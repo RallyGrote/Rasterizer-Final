@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <title>Plate Rasterizer</title>
+  <style>
+    *{
+      margin:0;
+    }
+  </style>
+</head>
+
+<body>
+  <canvas id="canv"></canvas>
+  <script src="./vertexShader.js"></script>
+  <script src="./fragmentShader.js"></script>
+
+  <script>
+    // async function so that there is no blocking when loading the object file
+    // loads the object file and returns it as as OBJ text
+
+    /**
+     * async functions that takes in an object file name and returns the parsed data
+     * has to be async to avoid code executing before everything is loaded (had a lot of issues with this)
+     * calls an await on fetching the object file and an await on parsing the object file
+    **/
+    async function loadOBJ(obj) {
+      let response = await fetch(obj);
+      let text = await response.text();
+      return parseOBJ(text);
+    }
+
+    // parses through the loaded object file and returns the positions, normals, uvs and indices
+    
+    /**
+     * takes a LOADED object file and parses it into different components
+     * 
+     * this function was used for an older version of this rasterizer where normals and uvs were used,
+     * however the current version does not use them and they are never even sent to the GPU. I fear that 
+     * attempting to remove them from this function will cause more issues than it will fix (there are no issues)
+     * so I decided to just leave it alone. Plus if I wanted to use the normals and uvs in the future, I wouldn't
+     * have to make changes to this function.
+    **/
+    function parseOBJ(objText) {
+      let positions = []; // Loaded with 3 floats for each vertex representing x y and z
+      let normals = []; // Loaded with 3 floats for each vertex representing x y and z
+      let uvs = []; // Loaded with 2 floats
+      let indices = []; // 
+      let lines = objText.split("\n");
+
+      let tempNormals = [];
+      let tempUVs = [];
+
+      for (let line of lines) {
+        let parts = line.trim().split(/\s+/);
+        let type = parts[0]; // I.E. "v", "vn", "vt", "f"
+
+        // Checks the type of the line and parses accordingly
+        if (type === "v") {
+          positions.push(parseFloat(parts[1]), parseFloat(parts[2]), parseFloat(parts[3]));
+        } else if (type === "vn") {
+          tempNormals.push(parseFloat(parts[1]), parseFloat(parts[2]), parseFloat(parts[3]));
+        } else if (type === "vt") {
+          tempUVs.push(parseFloat(parts[1]), parseFloat(parts[2]));
+        } else if (type === "f") {
+          // Remember to convert indexing (-1)
+          for (let i = 1; i <= 3; i++) {
+            // Split face elements into it's components (v/vt/vn) and subtracts 1 for proper indexing
+            // I hate this ugly line of code but it works and I'm too scared to touch it again
+            let [posIndex, uvIndex, normalIndex] = parts[i].split("/").map((x) => parseInt(x) - 1);
+
+            indices.push(posIndex);
+
+            // This is part that can be removed because the values aren't used anymore, but it doesn't hurt to keep
+            if (uvIndex !== undefined) {
+              uvs.push(tempUVs[uvIndex * 2], tempUVs[uvIndex * 2 + 1]);
+            }
+            if (normalIndex !== undefined) {
+              normals.push(tempNormals[normalIndex * 3], tempNormals[normalIndex * 3 + 1], tempNormals[normalIndex * 3 + 2]);
+            }
+          }
+        }
+      }
+      return { positions, normals, uvs, indices };
+    }
+
+    /**
+     * Main function where all the (even more) confusing stuff happens
+     * canvas is set up, shaders are created and linked to the GPU, calls are make to previous functions to load the object file, 
+     * and what feels like a million other things are done
+    **/
+    async function main() {
+      //Get and setup the canvas element and drawing context
+
+      let canvas = document.querySelector("#canv"); // Reference the canvas element
+      canvas.width = 640; // Set dimensions of the canvas element
+      canvas.height = 640;
+      let gl = canvas.getContext("webgl"); // 3d context for the canvas element
+
+
+      let shader = gl.createProgram();                                               //Create a program that we are going to use on the GPU
+      gl.attachShader(shader, loadShader(gl, gl.VERTEX_SHADER, vertexShader));       //Assign the vertex shader code to a memory slot on the GPU
+      gl.attachShader(shader, loadShader(gl, gl.FRAGMENT_SHADER, fragmentShader));   //Assign the vertex shader code to a memory slot on the GPU
+      gl.linkProgram(shader);                                                        //Do the compiling and linking on the GPU
+      if (!gl.getProgramParameter(shader, gl.LINK_STATUS)) { throw new Error(); }    //Do some error checking
+      gl.useProgram(shader);                                                         //Tell the GPU that this is the program to use
+
+
+      //Create the matrices we will use
+
+      let projectionMatrix = new Float32Array(16);  //Create the projection matrix
+      projectionMatrix[0] = 1.0;
+      projectionMatrix[5] = 1.0;
+      projectionMatrix[10] = 1.0;
+      projectionMatrix[14] = -2.0;
+      projectionMatrix[15] = 0.0;
+      projectionMatrix[11] = 1.0;
+
+      let modelViewMatrix = new Float32Array(16);   //Create the model view matrix
+      modelViewMatrix[0] = 1.0;
+      modelViewMatrix[5] = 1.0;
+      modelViewMatrix[10] = 1.0;
+      modelViewMatrix[15] = 1.0;
+      modelViewMatrix[14] = 4;                     //Z offset so we can see the triangle
+
+      let { positions, normals, uvs, indices } = await loadOBJ("plate.obj");
+
+
+      // Sets colors
+      let colors = [];
+      for (let i = 0; i < positions.length / 3; i++) { // Loop through the number of vertices
+        colors.push(1, .96, .88); // Push random RGB values to the colors array
+      }
+
+      // Create a memory slot for the vertices
+
+      gl.bindBuffer(gl.ARRAY_BUFFER,  gl.createBuffer());                              //Create a new buffer on the GPU and make it an array buffer
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(positions), gl.STATIC_DRAW);     //Put the positions into this new buffer
+      let aPosition = gl.getAttribLocation(shader, "aPosition");                        //Create a new variable called position that is the location attribute
+      gl.vertexAttribPointer(aPosition, 3, gl.FLOAT, false, 0, 0);                     //Create a vertex attribute that says they will be vec3s
+      gl.enableVertexAttribArray(aPosition);                                           //Enable the vertex attribute
+
+      if (normals.length > 0) {
+        gl.bindBuffer(gl.ARRAY_BUFFER,  gl.createBuffer());                              //Create a new buffer on the GPU and make it an array buffer
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(normals), gl.STATIC_DRAW);     //Put the positions into this new buffer
+        let aNormal = gl.getAttribLocation(shader, "aNormal");                                     //Create a new variable called position that is the location attribute
+        gl.vertexAttribPointer(aNormal, 3, gl.FLOAT, false, 0, 0);                                 //Create a vertex attribute that says they will be vec3s
+        gl.enableVertexAttribArray(aNormal);                             //Enable the vertex attribute
+      }
+
+      gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(colors), gl.STATIC_DRAW);
+      let aColor = gl.getAttribLocation(shader, "aColor");
+      gl.vertexAttribPointer(aColor, 3, gl.FLOAT, false, 0, 0);
+      gl.enableVertexAttribArray(aColor);
+
+
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer());
+      gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(indices), gl.STATIC_DRAW);
+
+      gl.uniformMatrix4fv(gl.getUniformLocation(shader, "uProjectionMatrix"), false, projectionMatrix);    //Create a uniform on the GPU called projectionMatrix
+
+      //Function to compile the shadersr
+      function loadShader(gl, type, source) {
+        let shader = gl.createShader(type);       //Allocate memory for the type of shader
+        gl.shaderSource(shader, source);          //Assign the code as a string
+        gl.compileShader(shader);                 //Tell the GPU to compile the shader
+        console.log(gl.getShaderInfoLog(shader))  //Logs what the error is in the console
+        return shader;
+      }
+
+      let time = 0.0;
+      function renderShape() {
+          time += .01;
+          modelViewMatrix[13] = Math.sin(time*2) * 1.2 - .7; // Create y movement
+          gl.uniformMatrix4fv(gl.getUniformLocation(shader, "uModelViewMatrix"), false, modelViewMatrix);  //Create a uniform on the GPU called modelViewMatrix
+          gl.uniform1f(gl.getUniformLocation(shader, "uTime"), time);
+
+          rotateShapeY(time); // Rotate the shape around the Y axis
+
+          gl.enable(gl.DEPTH_TEST);
+          gl.depthFunc(gl.LEQUAL);
+          gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+          gl.drawElements(gl.TRIANGLES, indices.length, gl.UNSIGNED_SHORT, 0);
+      }
+
+
+      function renderBackground() {
+        // Can use this if I want a random color and call call it in setInterval if I want flashing random colors
+        // gl.clearColor(Math.random(), Math.random(), Math.random(), 1);
+        gl.clearColor(0.529, 0.807, 0.922, 1.0);
+      }
+
+      function rotateShapeY(time) {
+        let cosAngle = Math.cos(time);
+        let sinAngle = Math.sin(time);
+
+
+        modelViewMatrix[0] = cosAngle;
+        modelViewMatrix[2] = sinAngle;
+        modelViewMatrix[8] = -sinAngle; // Invert negatives to change rotation direction
+        modelViewMatrix[10] = cosAngle;
+      }
+
+      setInterval(renderShape, 15);
+      renderBackground();
+    } // End of main function
+
+    main();
+
+  </script>
+</body>
+
+</html>
